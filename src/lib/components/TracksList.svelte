@@ -73,12 +73,12 @@
     </div>
   </div>
 
-  {#if displayed.length === 0}
+  {#if (library.loaded || library.searchResults !== null) && displayed.length === 0}
     <div class="empty">
       <Icon name="music" size={44} />
       <p>{library.searchResults !== null ? t("nothing_found") : t("no_tracks")}</p>
     </div>
-  {:else}
+  {:else if displayed.length > 0}
     <div class="list-head">
       <div></div>
       <div>{t("col_track")}</div>
@@ -97,6 +97,11 @@
           onmouseenter={() => (hoveredId = track.id)}
           onmouseleave={() => (hoveredId = null)}
           onclick={() => playFrom(idx)}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            ui.closeContextMenu();
+          }}
           onkeydown={(e) => {
             if (e.key === "Enter" || e.key === " ") playFrom(idx);
           }}

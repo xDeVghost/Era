@@ -130,31 +130,124 @@ pub fn extract_palette_from_image(img: &image::DynamicImage) -> ExtractedPalette
     }
 }
 
+const COVER_STEM_PRIORITY: &[&str] = &[
+    "cover", "folder", "front", "album", "artwork", "albumart",
+];
+const COVER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+fn is_disc_subfolder_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    for prefix in ["cd", "disc", "disk"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits = rest.trim_start_matches([' ', '-', '_']);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_cover_path_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(usize, PathBuf)> = None;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        if !COVER_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        if let Some(rank) = COVER_STEM_PRIORITY.iter().position(|&p| p == stem) {
+            if best.as_ref().map(|(b, _)| rank < *b).unwrap_or(true) {
+                best = Some((rank, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 pub fn find_folder_cover(audio_path: &Path) -> Option<Vec<u8>> {
     let dir = audio_path.parent()?;
-    const CANDIDATES: &[&str] = &[
-        "cover.jpg",
-        "cover.jpeg",
-        "cover.png",
-        "cover.webp",
-        "Cover.jpg",
-        "folder.jpg",
-        "Folder.jpg",
-        "folder.png",
-        "front.jpg",
-        "Front.jpg",
-        "album.jpg",
-        "Album.jpg",
-    ];
-    for name in CANDIDATES {
-        let p = dir.join(name);
-        if p.is_file() {
-            if let Ok(bytes) = std::fs::read(&p) {
-                return Some(bytes);
+    if let Some(p) = find_cover_path_in_dir(dir) {
+        if let Ok(bytes) = std::fs::read(&p) {
+            return Some(bytes);
+        }
+    }
+    if let Some(dir_name) = dir.file_name().and_then(|s| s.to_str()) {
+        if is_disc_subfolder_name(dir_name) {
+            if let Some(parent) = dir.parent() {
+                if let Some(p) = find_cover_path_in_dir(parent) {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        return Some(bytes);
+                    }
+                }
             }
         }
     }
     None
+}
+
+/// Saves cover image bytes as `cover.{jpg,png,webp}` inside `dir`.
+/// Returns `Ok(None)` when `overwrite == false` and a folder cover already exists.
+pub fn save_cover_to_folder(
+    dir: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<Option<PathBuf>, String> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    if !overwrite && find_cover_path_in_dir(dir).is_some() {
+        return Ok(None);
+    }
+    let filename = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => "cover.png",
+        Ok(image::ImageFormat::WebP) => "cover.webp",
+        _ => "cover.jpg",
+    };
+    if overwrite {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if stem == "cover" && COVER_EXTENSIONS.contains(&ext.as_str()) && fname != filename {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let dest = dir.join(filename);
+    std::fs::write(&dest, bytes).map_err(|e| format!("Failed to write folder cover: {e}"))?;
+    Ok(Some(dest))
 }
 
 fn format_hex((r, g, b): (u8, u8, u8)) -> String {
@@ -243,5 +336,34 @@ mod tests {
         let sb = u8::from_str_radix(&pal.surface_color[5..7], 16).unwrap();
         let lum = 0.299 * sr as f32 + 0.587 * sg as f32 + 0.114 * sb as f32;
         assert!(lum < 120.0, "Surface luminance {lum} should be dark enough for white text");
+    }
+
+    #[test]
+    fn find_folder_cover_case_insensitive_priority_and_disc_parent() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("era_cover_test_{nanos}"));
+        let disc_dir = base.join("CD 1");
+        std::fs::create_dir_all(&disc_dir).unwrap();
+
+        std::fs::write(base.join("Folder.JPG"), b"folder-bytes").unwrap();
+        std::fs::write(base.join("Cover.PNG"), b"cover-bytes").unwrap();
+        let track_in_root = base.join("01.flac");
+        let found_root = find_folder_cover(&track_in_root).expect("should find Cover.PNG");
+        assert_eq!(found_root, b"cover-bytes");
+
+        let track_in_disc = disc_dir.join("01.flac");
+        let found_parent =
+            find_folder_cover(&track_in_disc).expect("should find parent Cover.PNG for CD 1");
+        assert_eq!(found_parent, b"cover-bytes");
+
+        // Regular non-disc subfolder should NOT inherit parent cover
+        let other_dir = base.join("Singles");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        assert!(find_folder_cover(&other_dir.join("01.flac")).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

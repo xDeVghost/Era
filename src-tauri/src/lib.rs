@@ -76,6 +76,9 @@ pub fn run() {
     let lastfm_cb = lastfm.clone();
     let listenbrainz_cb = listenbrainz.clone();
     let sleep_cb = sleep.clone();
+    let db_session_cb = db.clone();
+    let last_saved_sig = Arc::new(Mutex::new(String::new()));
+    let last_saved_sig_cb = last_saved_sig.clone();
 
     let engine = Arc::new(AudioEngine::new(
         initial_audio,
@@ -84,6 +87,32 @@ pub fn run() {
             lastfm_cb.on_snapshot(&snap);
             listenbrainz_cb.on_snapshot(&snap);
             sleep_cb.set_local_playing(snap.state == "playing");
+
+            if !snap.queue.is_empty() {
+                let ids: String = snap
+                    .queue
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sig = format!(
+                    "{}|{}|{}|{}|{}",
+                    snap.queue_index, snap.shuffle, snap.repeat, snap.automix, ids
+                );
+                let mut prev = last_saved_sig_cb.lock();
+                if *prev != sig {
+                    *prev = sig;
+                    drop(prev);
+                    let session = models::SavedPlaybackSession {
+                        queue: snap.queue.clone(),
+                        queue_index: snap.queue_index,
+                        shuffle: snap.shuffle,
+                        repeat: snap.repeat.clone(),
+                        automix: snap.automix,
+                    };
+                    let _ = db_session_cb.set_setting_json("last_playback_session", &session);
+                }
+            }
 
             if let Some(app) = app_slot_cb.lock().as_ref() {
                 let _ = app.emit("playback://state", &snap);
@@ -330,6 +359,30 @@ pub fn run() {
 
             let scan_db = db_setup.clone();
             let scan_app = handle.clone();
+            if initial_app.restore_last_track {
+                if let Some(saved) =
+                    scan_db.get_setting_json::<models::SavedPlaybackSession>("last_playback_session")
+                {
+                    if let Some((tracks, start_index, shuffle, repeat, automix)) =
+                        filter_restorable_session(saved)
+                    {
+                        let ids: String = tracks
+                            .iter()
+                            .map(|t| t.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        *last_saved_sig.lock() =
+                            format!("{start_index}|{shuffle}|{repeat}|{automix}|{ids}");
+                        engine_setup.send(EngineCommand::RestoreSession {
+                            tracks,
+                            start_index,
+                            shuffle,
+                            repeat,
+                            automix,
+                        });
+                    }
+                }
+            }
             if scan_db.get_folders().map(|f| !f.is_empty()).unwrap_or(false) {
                 std::thread::spawn(move || {
                     let _ = library::scanner::scan_library(&scan_app, &scan_db);
@@ -389,6 +442,10 @@ pub fn run() {
             commands::add_music_folder,
             commands::remove_music_folder,
             commands::scan_library,
+            commands::show_album_in_explorer,
+            commands::set_album_cover,
+            commands::fetch_album_cover,
+            commands::sync_missing_album_covers,
             commands::hide_sample_track,
             commands::restore_sample_track,
             commands::get_albums,
@@ -402,6 +459,8 @@ pub fn run() {
             commands::create_playlist,
             commands::rename_playlist,
             commands::delete_playlist,
+            commands::set_playlist_cover,
+            commands::clear_playlist_cover,
             commands::get_playlist_tracks,
             commands::add_to_playlist,
             commands::remove_from_playlist,
@@ -464,4 +523,33 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Era");
+}
+
+fn filter_restorable_session(
+    saved: models::SavedPlaybackSession,
+) -> Option<(Vec<models::Track>, usize, bool, String, bool)> {
+    let saved_cur_id = saved.queue.get(saved.queue_index).map(|t| t.id.clone());
+    let filtered: Vec<models::Track> = saved
+        .queue
+        .into_iter()
+        .filter(|t| {
+            t.path.starts_with("http://")
+                || t.path.starts_with("https://")
+                || std::path::Path::new(&t.path).is_file()
+        })
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    let new_idx = saved_cur_id
+        .as_deref()
+        .and_then(|cid| filtered.iter().position(|t| t.id == cid))
+        .unwrap_or_else(|| saved.queue_index.min(filtered.len() - 1));
+    Some((
+        filtered,
+        new_idx,
+        saved.shuffle,
+        saved.repeat,
+        saved.automix,
+    ))
 }

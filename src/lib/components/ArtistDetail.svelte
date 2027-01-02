@@ -145,6 +145,11 @@
                 onmouseenter={() => (hoveredTrackId = track.id)}
                 onmouseleave={() => (hoveredTrackId = null)}
                 onclick={() => onTrackClick(idx)}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  ui.closeContextMenu();
+                }}
                 onkeydown={(e) => {
                   if (e.key === "Enter" || e.key === " ") onTrackClick(idx);
                 }}

@@ -5,9 +5,10 @@
   import { pluralTracksLoc, t } from "../i18n.svelte";
   import { library } from "../stores/library.svelte";
   import { player } from "../stores/player.svelte";
-  import { ui } from "../stores/ui.svelte";
+  import { ui, type ContextMenuItem } from "../stores/ui.svelte";
   import type { Playlist, Track } from "../types";
   import Icon from "./Icon.svelte";
+  import PlaylistCover from "./PlaylistCover.svelte";
 
   interface Props {
     playlistId: string;
@@ -38,6 +39,40 @@
       : (library.playlists.find((p) => p.id === playlistId) ?? meta ?? null)
   );
   const totalDuration = $derived(tracks.reduce((a, t) => a + t.duration_ms, 0));
+  const detailCovers = $derived.by(() => {
+    if (playlist?.cover_paths?.length) return playlist.cover_paths;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const tr of tracks) {
+      if (tr.cover_path && !seen.has(tr.cover_path)) {
+        seen.add(tr.cover_path);
+        out.push(tr.cover_path);
+        if (out.length === 4) break;
+      }
+    }
+    return out;
+  });
+
+  function openCoverContextMenu(e: MouseEvent) {
+    if (source !== "local" || !playlist) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        label: t("ctx_load_cover"),
+        icon: "image",
+        action: () => library.pickAndSetPlaylistCover(playlist.id),
+      },
+    ];
+    if (playlist.custom_cover_path) {
+      items.push({
+        label: t("ctx_clear_cover"),
+        icon: "close",
+        action: () => library.clearPlaylistCover(playlist.id),
+      });
+    }
+    ui.openContextMenu(e.clientX, e.clientY, items);
+  }
 
   $effect(() => {
     const id = playlistId;
@@ -157,6 +192,19 @@
       <Icon name="back" size={22} />
     </button>
 
+    <div
+      class={["pl-cover", source === "local" && "editable"]}
+      role="presentation"
+      oncontextmenu={openCoverContextMenu}
+    >
+      <PlaylistCover
+        customCover={playlist?.custom_cover_path}
+        covers={detailCovers}
+        alt={playlist?.name ?? ""}
+        iconSize={26}
+      />
+    </div>
+
     <div class="title-block">
       {#if editingName}
         <form
@@ -227,6 +275,11 @@
           tabindex="0"
           onclick={() => {
             if (!justDragged) player.playTracks(tracks, idx);
+          }}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            ui.closeContextMenu();
           }}
           onkeydown={(e) => {
             if (e.key === "Enter" || e.key === " ") player.playTracks(tracks, idx);
@@ -320,6 +373,20 @@
     padding-bottom: 18px;
     border-bottom: 1px solid var(--border);
     margin-bottom: 12px;
+  }
+
+  .pl-cover {
+    width: 60px;
+    height: 60px;
+    flex-shrink: 0;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    box-shadow: var(--shadow-1);
+    background: var(--bg-subtle);
+  }
+
+  .pl-cover.editable {
+    cursor: context-menu;
   }
 
   .title-block {

@@ -15,6 +15,13 @@ use std::time::{Duration, Instant};
 
 pub enum EngineCommand {
     PlayTracks { tracks: Vec<Track>, start_index: usize },
+    RestoreSession {
+        tracks: Vec<Track>,
+        start_index: usize,
+        shuffle: bool,
+        repeat: String,
+        automix: bool,
+    },
     TogglePlayPause,
     Play,
     Pause,
@@ -484,6 +491,30 @@ impl RuntimeState {
         self.energy = AudioEnergy::default();
     }
 
+    fn restore_session(
+        &mut self,
+        tracks: Vec<Track>,
+        start_index: usize,
+        shuffle: bool,
+        repeat: String,
+        automix: bool,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.playing_flag.store(false, Ordering::Relaxed);
+        self.clear_buffered_audio();
+        self.decoder = None;
+        self.original_queue = tracks.clone();
+        self.queue = tracks;
+        self.queue_index = start_index.min(self.queue.len() - 1);
+        self.shuffle = shuffle;
+        self.repeat = repeat;
+        self.automix = automix;
+        self.state = "paused".to_string();
+        self.update_audio_path_info();
+    }
+
     fn update_audio_path_info(&mut self) {
         let bypass = self.is_strict_bypass();
         let (codec, bitrate, sr, bd, ch) = match (self.current_track(), &self.decoder) {
@@ -910,6 +941,18 @@ fn engine_loop(
                     }
                     rt.open_current_track(true);
                 }
+                EngineCommand::RestoreSession {
+                    tracks,
+                    start_index,
+                    shuffle,
+                    repeat,
+                    automix,
+                } => {
+                    if tracks.is_empty() {
+                        continue;
+                    }
+                    rt.restore_session(tracks, start_index, shuffle, repeat, automix);
+                }
                 EngineCommand::TogglePlayPause => match rt.state.as_str() {
                     "playing" => {
                         rt.state = "paused".to_string();
@@ -965,6 +1008,9 @@ fn engine_loop(
                     }
                 }
                 EngineCommand::SeekTo(ms) => {
+                    if rt.decoder.is_none() && !rt.queue.is_empty() {
+                        rt.open_current_track(false);
+                    }
                     if let Some(d) = &mut rt.decoder {
                         let _ = d.seek_ms(ms);
                     }
@@ -1620,5 +1666,53 @@ mod tests {
         let mut shared_rt = RuntimeState::new(AudioSettings::default());
         assert_eq!(shared_rt.plan_dead_output_recovery(), RecoveryAction::ReopenSame);
         assert_eq!(shared_rt.plan_dead_output_recovery(), RecoveryAction::Stop);
+    }
+
+    #[test]
+    fn restore_session_sets_paused_at_zero_without_opening_output() {
+        let make_t = |id: &str, dur: u64| Track {
+            id: id.into(),
+            path: format!("/music/{id}.flac"),
+            title: id.into(),
+            artist: "A".into(),
+            album: "Al".into(),
+            album_artist: "A".into(),
+            genre: String::new(),
+            year: None,
+            track_number: None,
+            disc_number: None,
+            duration_ms: dur,
+            codec: "FLAC".into(),
+            bitrate_kbps: 0,
+            sample_rate: 48000,
+            bit_depth: Some(24),
+            channels: 2,
+            replaygain_track_db: None,
+            replaygain_album_db: None,
+            cover_hash: None,
+            cover_path: None,
+            accent_color: "#000000".into(),
+            surface_color: "#000000".into(),
+            provider_id: "local".into(),
+            date_added: 0,
+        };
+        let mut rt = RuntimeState::new(AudioSettings::default());
+        rt.restore_session(
+            vec![make_t("t1", 120_000), make_t("t2", 240_000)],
+            1,
+            true,
+            "all".to_string(),
+            false,
+        );
+        let snap = rt.build_snapshot();
+        assert_eq!(snap.state, "paused");
+        assert_eq!(snap.queue.len(), 2);
+        assert_eq!(snap.queue_index, 1);
+        assert_eq!(snap.position_ms, 0);
+        assert_eq!(snap.duration_ms, 240_000);
+        assert!(snap.shuffle);
+        assert_eq!(snap.repeat, "all");
+        assert!(rt.output.is_none());
+        assert!(rt.decoder.is_none());
     }
 }

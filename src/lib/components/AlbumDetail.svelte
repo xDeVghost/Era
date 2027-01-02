@@ -103,6 +103,49 @@
       ui.addToPlaylistTracks = chosen;
     }
   }
+
+  function openCoverContextMenu(e: MouseEvent) {
+    if (source !== "local") return;
+    e.preventDefault();
+    e.stopPropagation();
+    ui.openContextMenu(e.clientX, e.clientY, [
+      {
+        label: t("ctx_load_cover"),
+        icon: "image",
+        action: async () => {
+          await library.pickAndSetAlbumCover(albumId);
+        },
+      },
+      {
+        label: t("ctx_fetch_cover_online"),
+        icon: "download",
+        action: async () => {
+          await library.fetchAlbumCoverOnline(albumId);
+        },
+      },
+      {
+        label: t("ctx_show_in_explorer"),
+        icon: "folder",
+        action: async () => {
+          try {
+            await invoke("show_album_in_explorer", { albumId });
+          } catch (err) {
+            ui.showToast(String(err));
+          }
+        },
+      },
+      { kind: "separator" },
+      {
+        label: t("ctx_refresh"),
+        icon: "refresh",
+        shortcut: "Ctrl+R",
+        action: async () => {
+          await library.rescan();
+          await library.refreshAll();
+        },
+      },
+    ]);
+  }
 </script>
 
 <div class="album-page">
@@ -138,7 +181,7 @@
   <div class="album-card-sheet">
     <div class="album-header">
       <div class="cover-panel" style="background: linear-gradient(145deg, {surfaceColor}, rgba(0,0,0,0.28));">
-        <div class="cover-frame">
+        <div class="cover-frame" role="region" aria-label={album?.title ?? "Album"} oncontextmenu={openCoverContextMenu}>
           {#if cover}
             <img src={cover} alt={album?.title ?? "Album"} />
           {:else}
@@ -218,6 +261,11 @@
               onmouseenter={() => (hoveredTrackId = track.id)}
               onmouseleave={() => (hoveredTrackId = null)}
               onclick={(e) => onRowClick(e, track, idx)}
+              oncontextmenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                ui.closeContextMenu();
+              }}
               onkeydown={(e) => {
                 if (e.key === "Enter" || e.key === " ") playFromIndex(idx);
               }}

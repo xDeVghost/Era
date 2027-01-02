@@ -6,6 +6,7 @@
   import ArtistDetail from "./lib/components/ArtistDetail.svelte";
   import AudioPanel from "./lib/components/AudioPanel.svelte";
   import CastPopover from "./lib/components/CastPopover.svelte";
+  import ContextMenu from "./lib/components/ContextMenu.svelte";
   import MiniPlayer from "./lib/components/MiniPlayer.svelte";
   import NowPlayingView from "./lib/components/NowPlayingView.svelte";
   import PlaylistDetail from "./lib/components/PlaylistDetail.svelte";
@@ -18,13 +19,52 @@
   import TopNav from "./lib/components/TopNav.svelte";
   import TracksList from "./lib/components/TracksList.svelte";
   import { cast } from "./lib/stores/cast.svelte";
+  import { t } from "./lib/i18n.svelte";
   import { library } from "./lib/stores/library.svelte";
   import { player } from "./lib/stores/player.svelte";
   import { ui } from "./lib/stores/ui.svelte";
 
+  function onGlobalContextMenu(e: MouseEvent) {
+    if (e.defaultPrevented) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest('input, textarea, [contenteditable="true"]')
+    ) {
+      return;
+    }
+    e.preventDefault();
+    ui.openContextMenu(e.clientX, e.clientY, [
+      {
+        label: t("ctx_refresh"),
+        icon: "refresh",
+        shortcut: "Ctrl+R",
+        action: async () => {
+          await library.rescan();
+          await library.refreshAll();
+        },
+      },
+      { kind: "separator" },
+      {
+        label: t("ctx_sync_covers"),
+        icon: "image",
+        disabled: library.coverSync.syncing,
+        action: async () => {
+          await library.syncMissingCovers();
+        },
+      },
+    ]);
+  }
+
   async function onKeyDown(e: KeyboardEvent) {
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+    if ((e.ctrlKey && e.code === "KeyR") || e.code === "F5") {
+      e.preventDefault();
+      await library.rescan();
+      await library.refreshAll();
+      return;
+    }
 
     if (e.code === "Space") {
       e.preventDefault();
@@ -58,7 +98,8 @@
     } else if (e.key === "f" || e.key === "F" || e.key === "а" || e.key === "А") {
       await ui.toggleFullscreen();
     } else if (e.key === "Escape") {
-      if (ui.settingsOpen) ui.settingsOpen = false;
+      if (ui.contextMenu) ui.closeContextMenu();
+      else if (ui.settingsOpen) ui.settingsOpen = false;
       else if (ui.tagEditorTrack) ui.tagEditorTrack = null;
       else if (ui.addToPlaylistTracks) ui.addToPlaylistTracks = null;
       else if (ui.audioPanelOpen) ui.audioPanelOpen = false;
@@ -70,16 +111,20 @@
     }
   }
 
-  onMount(async () => {
-    await ui.init();
-    library.syncSortFromSettings(ui.settings);
-    await Promise.all([library.init(), player.init(), cast.init()]);
+  onMount(() => {
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("contextmenu", onGlobalContextMenu);
+    (async () => {
+      await ui.init();
+      library.syncSortFromSettings(ui.settings);
+      await Promise.all([library.init(), player.init(), cast.init()]);
+    })();
   });
 
   onDestroy(() => {
     player.destroy();
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("contextmenu", onGlobalContextMenu);
   });
 </script>
 
@@ -138,6 +183,10 @@
 
   {#if ui.addToPlaylistTracks}
     <AddToPlaylistModal tracks={ui.addToPlaylistTracks} />
+  {/if}
+
+  {#if ui.contextMenu}
+    <ContextMenu />
   {/if}
 
   {#if ui.toast}

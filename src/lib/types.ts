@@ -42,6 +42,7 @@ export interface Playlist {
   name: string;
   track_count: number;
   cover_paths: string[];
+  custom_cover_path?: string | null;
   created_at: number;
 }
 
@@ -130,6 +131,20 @@ export interface ScanProgress {
   current_file: string;
 }
 
+export interface CoverSyncProgress {
+  syncing: boolean;
+  processed: number;
+  total: number;
+  found: number;
+  current_album: string;
+}
+
+export interface CoverSyncSummary {
+  total: number;
+  found: number;
+  skipped: number;
+}
+
 export interface WallhavenWallpaper {
   id: string;
   path: string;
@@ -162,6 +177,7 @@ export interface AppSettings {
   prevent_sleep: boolean;
   online_lyrics: boolean;
   sample_track_hidden: boolean;
+  restore_last_track: boolean;
   theme: "light" | "dark" | "system";
   dynamic_mini_player_tint: boolean;
   background_mode: "pixelart" | "wallhaven" | "custom" | "cover-blur";

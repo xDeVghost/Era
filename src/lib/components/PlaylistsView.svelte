@@ -1,18 +1,97 @@
 <script lang="ts">
-  import { coverUrl } from "../format";
   import { pluralTracksLoc, t } from "../i18n.svelte";
   import { library } from "../stores/library.svelte";
-  import { ui } from "../stores/ui.svelte";
+  import { player } from "../stores/player.svelte";
+  import { ui, type ContextMenuItem } from "../stores/ui.svelte";
+  import type { Playlist } from "../types";
   import Icon from "./Icon.svelte";
+  import PlaylistCover from "./PlaylistCover.svelte";
 
   let newName = $state("");
   let creating = $state(false);
+  let confirmDeletePl = $state<Playlist | null>(null);
+
+  $effect(() => {
+    if (!confirmDeletePl) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        confirmDeletePl = null;
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  });
 
   async function create() {
     if (!newName.trim()) return;
     await library.createPlaylist(newName.trim());
     newName = "";
     creating = false;
+  }
+
+  async function confirmDelete() {
+    if (!confirmDeletePl) return;
+    const id = confirmDeletePl.id;
+    confirmDeletePl = null;
+    await library.deletePlaylist(id);
+  }
+
+  function openPlaylistContextMenu(e: MouseEvent, pl: Playlist) {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        label: t("pl_play"),
+        icon: "play",
+        action: async () => {
+          const list = await library.getPlaylistTracks(pl.id);
+          if (!list.length) {
+            ui.showToast(t("pl_no_tracks"));
+            return;
+          }
+          await player.playTracks(list, 0);
+        },
+      },
+      {
+        label: t("add_to_queue"),
+        icon: "plus",
+        action: async () => {
+          const list = await library.getPlaylistTracks(pl.id);
+          if (!list.length) {
+            ui.showToast(t("pl_no_tracks"));
+            return;
+          }
+          await player.addToQueue(list);
+          ui.showToast(t("added_to_queue"));
+        },
+      },
+      { kind: "separator" },
+      {
+        label: t("ctx_load_cover"),
+        icon: "image",
+        action: () => library.pickAndSetPlaylistCover(pl.id),
+      },
+    ];
+    if (pl.custom_cover_path) {
+      items.push({
+        label: t("ctx_clear_cover"),
+        icon: "close",
+        action: () => library.clearPlaylistCover(pl.id),
+      });
+    }
+    items.push(
+      { kind: "separator" },
+      {
+        label: t("delete"),
+        icon: "trash",
+        danger: true,
+        action: () => {
+          confirmDeletePl = pl;
+        },
+      }
+    );
+    ui.openContextMenu(e.clientX, e.clientY, items);
   }
 </script>
 
@@ -43,13 +122,13 @@
     {/if}
   </div>
 
-  {#if library.playlists.length === 0}
+  {#if library.loaded && library.playlists.length === 0}
     <div class="empty">
       <Icon name="queue" size={50} />
       <h3>{t("pl_empty_title")}</h3>
       <p>{t("pl_empty_desc")}</p>
     </div>
-  {:else}
+  {:else if library.playlists.length > 0}
     <div class="grid">
       {#each library.playlists as pl (pl.id)}
         <div
@@ -57,22 +136,17 @@
           role="button"
           tabindex="0"
           onclick={() => ui.openPlaylist(pl.id)}
+          oncontextmenu={(e) => openPlaylistContextMenu(e, pl)}
           onkeydown={(e) => {
             if (e.key === "Enter" || e.key === " ") ui.openPlaylist(pl.id);
           }}
         >
           <div class="mosaic">
-            {#if pl.cover_paths.length === 0}
-              <div class="mosaic-empty"><Icon name="queue" size={44} /></div>
-            {:else if pl.cover_paths.length < 4}
-              <img src={coverUrl(pl.cover_paths[0])} alt={pl.name} />
-            {:else}
-              <div class="mosaic-grid">
-                {#each pl.cover_paths.slice(0, 4) as cp}
-                  <img src={coverUrl(cp)} alt="" />
-                {/each}
-              </div>
-            {/if}
+            <PlaylistCover
+              customCover={pl.custom_cover_path}
+              covers={pl.cover_paths}
+              alt={pl.name}
+            />
           </div>
           <div class="meta">
             <div class="name">{pl.name}</div>
@@ -83,6 +157,35 @@
     </div>
   {/if}
 </div>
+
+{#if confirmDeletePl}
+  <div
+    class="confirm-backdrop"
+    role="presentation"
+    onclick={() => (confirmDeletePl = null)}
+  >
+    <div
+      class="confirm-modal"
+      role="dialog"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === "Escape") confirmDeletePl = null;
+      }}
+    >
+      <h3>{t("pl_delete_confirm_title")}</h3>
+      <p>«{confirmDeletePl.name}» — {t("pl_delete_confirm_desc")}</p>
+      <div class="confirm-actions">
+        <button class="btn-soft" onclick={() => (confirmDeletePl = null)}>
+          {t("cancel")}
+        </button>
+        <button class="btn-danger" onclick={confirmDelete}>
+          {t("delete")}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .playlists-page {
@@ -170,35 +273,6 @@
     overflow: hidden;
   }
 
-  .mosaic > img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-
-  .mosaic-grid {
-    width: 100%;
-    height: 100%;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: 1fr 1fr;
-  }
-
-  .mosaic-grid img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-
-  .mosaic-empty {
-    width: 100%;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-muted);
-  }
-
   .meta {
     padding: 11px 12px 13px;
   }
@@ -238,5 +312,73 @@
     margin: 0;
     font-size: 13.5px;
     color: var(--text-secondary);
+  }
+
+  .confirm-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(4px);
+    z-index: 90;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .confirm-modal {
+    width: 390px;
+    max-width: 100%;
+    padding: 22px 24px 18px;
+    border-radius: var(--radius-lg);
+    background: var(--surface-popover);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-3);
+  }
+
+  .confirm-modal h3 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+  }
+
+  .confirm-modal p {
+    margin: 10px 0 18px;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .btn-soft {
+    height: 34px;
+    padding: 0 16px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+    font-size: 13px;
+  }
+
+  .btn-soft:hover {
+    background: var(--bg-hover);
+  }
+
+  .btn-danger {
+    height: 34px;
+    padding: 0 16px;
+    border-radius: var(--radius-pill);
+    background: #d93025;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .btn-danger:hover {
+    filter: brightness(1.06);
   }
 </style>

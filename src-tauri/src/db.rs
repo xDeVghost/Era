@@ -99,7 +99,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS playlists (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                cover_path TEXT
             );
 
             CREATE TABLE IF NOT EXISTS playlist_tracks (
@@ -125,6 +126,18 @@ impl Database {
             );",
         )
         .map_err(|e| format!("Schema init error: {e}"))?;
+
+        let has_playlist_cover_col = conn
+            .prepare("PRAGMA table_info(playlists)")
+            .map_err(|e| format!("Schema inspect error: {e}"))?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("Schema inspect error: {e}"))?
+            .filter_map(Result::ok)
+            .any(|name| name == "cover_path");
+        if !has_playlist_cover_col {
+            conn.execute("ALTER TABLE playlists ADD COLUMN cover_path TEXT", [])
+                .map_err(|e| format!("Playlist cover migration error: {e}"))?;
+        }
         Ok(())
     }
 
@@ -437,6 +450,91 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_album_cover(
+        &self,
+        album_id: &str,
+        cover_hash: &str,
+        cover_path: &str,
+        accent_color: &str,
+        surface_color: &str,
+    ) -> Result<Vec<Track>, String> {
+        let mut tracks = self.get_album_tracks(album_id)?;
+        if tracks.is_empty() {
+            return Ok(tracks);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE tracks
+                     SET cover_hash = ?2, cover_path = ?3, accent_color = ?4, surface_color = ?5
+                     WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            for t in &mut tracks {
+                stmt.execute(params![
+                    t.id,
+                    cover_hash,
+                    cover_path,
+                    accent_color,
+                    surface_color
+                ])
+                .map_err(|e| e.to_string())?;
+                t.cover_hash = Some(cover_hash.to_string());
+                t.cover_path = Some(cover_path.to_string());
+                t.accent_color = accent_color.to_string();
+                t.surface_color = surface_color.to_string();
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(tracks)
+    }
+
+    pub fn count_distinct_albums_in_dir(&self, dir: &std::path::Path) -> Result<usize, String> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT path, album_artist, artist, album FROM tracks WHERE provider_id = 'local'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let target_norm = if cfg!(windows) {
+            Some(dir.to_string_lossy().to_lowercase())
+        } else {
+            None
+        };
+
+        let mut album_ids = std::collections::HashSet::new();
+        for row in rows {
+            let (path, album_artist, artist, album) = row.map_err(|e| e.to_string())?;
+            let Some(parent) = std::path::Path::new(&path).parent() else {
+                continue;
+            };
+            let matches = match &target_norm {
+                Some(t) => parent.to_string_lossy().to_lowercase() == *t,
+                None => parent == dir,
+            };
+            if matches {
+                let aa = if album_artist.trim().is_empty() {
+                    artist
+                } else {
+                    album_artist
+                };
+                album_ids.insert(make_album_id(&aa, &album));
+            }
+        }
+        Ok(album_ids.len())
+    }
+
     pub fn get_tracks(&self, sort_by: &str, ascending: bool) -> Result<Vec<Track>, String> {
         let order_col = match sort_by {
             "artist" => "artist COLLATE NOCASE",
@@ -691,7 +789,7 @@ impl Database {
     pub fn get_playlists(&self) -> Result<Vec<Playlist>, String> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT id, name, created_at FROM playlists ORDER BY created_at DESC")
+            .prepare("SELECT id, name, created_at, cover_path FROM playlists ORDER BY created_at DESC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -699,13 +797,20 @@ impl Database {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
 
         let mut playlists = Vec::new();
         for r in rows {
-            let (id, name, created_at) = r.map_err(|e| e.to_string())?;
+            let (id, name, created_at, raw_custom_cover) = r.map_err(|e| e.to_string())?;
+            let custom_cover_path = raw_custom_cover.filter(|p| {
+                !p.trim().is_empty()
+                    && (p.starts_with("http://")
+                        || p.starts_with("https://")
+                        || std::path::Path::new(p).is_file())
+            });
             let track_count: u32 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id = ?1",
@@ -715,10 +820,14 @@ impl Database {
                 .unwrap_or(0);
             let mut cover_stmt = conn
                 .prepare(
-                    "SELECT DISTINCT t.cover_path FROM playlist_tracks pt
+                    "SELECT t.cover_path
+                     FROM playlist_tracks pt
                      JOIN tracks t ON t.id = pt.track_id
-                     WHERE pt.playlist_id = ?1 AND t.cover_path IS NOT NULL
-                     ORDER BY pt.position ASC
+                     WHERE pt.playlist_id = ?1
+                       AND t.cover_path IS NOT NULL
+                       AND t.cover_path != ''
+                     GROUP BY t.cover_path
+                     ORDER BY MIN(pt.position) ASC
                      LIMIT 4",
                 )
                 .map_err(|e| e.to_string())?;
@@ -733,6 +842,7 @@ impl Database {
                 name,
                 track_count,
                 cover_paths: covers,
+                custom_cover_path,
                 created_at,
             });
         }
@@ -753,6 +863,7 @@ impl Database {
             name: name.trim().to_string(),
             track_count: 0,
             cover_paths: Vec::new(),
+            custom_cover_path: None,
             created_at: now,
         })
     }
@@ -764,6 +875,20 @@ impl Database {
             params![id, name.trim()],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_playlist_cover(&self, id: &str, cover_path: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock();
+        let changed = conn
+            .execute(
+                "UPDATE playlists SET cover_path = ?2 WHERE id = ?1",
+                params![id, cover_path],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Плейлист не найден".to_string());
+        }
         Ok(())
     }
 
@@ -1132,5 +1257,122 @@ mod tests {
         assert_eq!(deleted, 1);
         assert!(!db.has_sample_tracks().unwrap());
         assert_eq!(db.get_playlist_tracks(&pl.id).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn update_album_cover_and_count_distinct_albums_in_dir() {
+        let db = Database::open_in_memory().unwrap();
+        let mut t1 = sample_track("a1", "Track 1", "Polyphia", "The Most Hated", 1);
+        t1.path = "/music/most_hated/01.flac".to_string();
+        let mut t2 = sample_track("a2", "Track 2", "Polyphia", "The Most Hated", 2);
+        t2.path = "/music/most_hated/02.flac".to_string();
+        let mut t3 = sample_track("b1", "Track 1", "Artist B", "Album B", 1);
+        t3.path = "/music/mixed/01.flac".to_string();
+        let mut t4 = sample_track("b2", "Track 2", "Artist C", "Album C", 1);
+        t4.path = "/music/mixed/02.flac".to_string();
+        db.upsert_tracks_batch(&[(t1, 1, 10), (t2, 1, 10), (t3, 1, 10), (t4, 1, 10)])
+            .unwrap();
+
+        let album_id = make_album_id("Polyphia", "The Most Hated");
+        let updated = db
+            .update_album_cover(&album_id, "abc123", "/cache/abc123.jpg", "#112233", "#445566")
+            .unwrap();
+        assert_eq!(updated.len(), 2);
+        assert!(updated
+            .iter()
+            .all(|t| t.cover_path.as_deref() == Some("/cache/abc123.jpg")
+                && t.cover_hash.as_deref() == Some("abc123")
+                && t.accent_color == "#112233"
+                && t.surface_color == "#445566"));
+
+        let reloaded = db.get_album_tracks(&album_id).unwrap();
+        assert!(reloaded
+            .iter()
+            .all(|t| t.cover_path.as_deref() == Some("/cache/abc123.jpg")));
+
+        assert_eq!(
+            db.count_distinct_albums_in_dir(std::path::Path::new("/music/most_hated"))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.count_distinct_albums_in_dir(std::path::Path::new("/music/mixed"))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn legacy_playlists_table_migrates_cover_path_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE playlists (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             INSERT INTO playlists (id, name, created_at) VALUES ('p1', 'Old Mix', 100);",
+        )
+        .unwrap();
+        let db = Database {
+            conn: Mutex::new(conn),
+        };
+        db.init_schema().unwrap();
+        let pls = db.get_playlists().unwrap();
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].id, "p1");
+        assert_eq!(pls[0].custom_cover_path, None);
+    }
+
+    #[test]
+    fn playlist_collage_distinct_order_and_custom_cover() {
+        let db = Database::open_in_memory().unwrap();
+        let mut t1 = sample_track("t1", "Song 1", "A", "Al1", 1);
+        t1.cover_path = Some("/c/1.jpg".to_string());
+        let mut t2 = sample_track("t2", "Song 2", "B", "Al2", 1);
+        t2.cover_path = Some("/c/2.jpg".to_string());
+        let mut t3 = sample_track("t3", "Song 3", "A", "Al1", 2);
+        t3.cover_path = Some("/c/1.jpg".to_string());
+        let mut t4 = sample_track("t4", "Song 4", "C", "Al3", 1);
+        t4.cover_path = Some("/c/3.jpg".to_string());
+        db.upsert_tracks_batch(&[
+            (t1, 1, 10),
+            (t2, 1, 10),
+            (t3, 1, 10),
+            (t4, 1, 10),
+        ])
+        .unwrap();
+
+        let pl = db.create_playlist("Collage").unwrap();
+        db.add_to_playlist(&pl.id, &["t1".into(), "t2".into(), "t3".into(), "t4".into()])
+            .unwrap();
+
+        let list = db.get_playlists().unwrap();
+        assert_eq!(list[0].cover_paths, vec!["/c/1.jpg", "/c/2.jpg", "/c/3.jpg"]);
+        assert_eq!(list[0].custom_cover_path, None);
+
+        let tmp = std::env::temp_dir().join(format!("era_pl_cover_{}.jpg", std::process::id()));
+        std::fs::write(&tmp, b"fake").unwrap();
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        db.set_playlist_cover(&pl.id, Some(&tmp_str)).unwrap();
+        let with_custom = db.get_playlists().unwrap();
+        assert_eq!(with_custom[0].custom_cover_path.as_deref(), Some(tmp_str.as_str()));
+        assert_eq!(
+            with_custom[0].cover_paths,
+            vec!["/c/1.jpg", "/c/2.jpg", "/c/3.jpg"]
+        );
+
+        db.set_playlist_cover(&pl.id, None).unwrap();
+        let cleared = db.get_playlists().unwrap();
+        assert_eq!(cleared[0].custom_cover_path, None);
+        assert_eq!(
+            cleared[0].cover_paths,
+            vec!["/c/1.jpg", "/c/2.jpg", "/c/3.jpg"]
+        );
+
+        assert!(db.set_playlist_cover("missing-id", None).is_err());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

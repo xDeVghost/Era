@@ -184,6 +184,7 @@ pub fn scan_library(app: &AppHandle, db: &Database) -> Result<usize, String> {
         db.upsert_tracks_batch(&parsed)?;
     }
     let _ = db.remove_missing_paths(&seen_paths, &accessible_roots, &folders)?;
+    let _ = backfill_folder_covers(db);
 
     let _ = app.emit(
         "library://scan-progress",
@@ -196,6 +197,48 @@ pub fn scan_library(app: &AppHandle, db: &Database) -> Result<usize, String> {
     );
     let _ = app.emit("library://updated", ());
     Ok(inserted)
+}
+
+pub fn backfill_folder_covers(db: &Database) -> Result<usize, String> {
+    let tracks = db.get_tracks("title", true)?;
+    let mut seen_albums: HashSet<String> = HashSet::new();
+    let mut updated_albums = 0usize;
+
+    for t in tracks {
+        if t.provider_id != "local" {
+            continue;
+        }
+        let has_valid_cover = t
+            .cover_path
+            .as_deref()
+            .map(|p| !p.is_empty() && Path::new(p).is_file())
+            .unwrap_or(false);
+        if has_valid_cover {
+            continue;
+        }
+        let aa = if t.album_artist.trim().is_empty() {
+            &t.artist
+        } else {
+            &t.album_artist
+        };
+        let album_id = crate::models::make_album_id(aa, &t.album);
+        if !seen_albums.insert(album_id.clone()) {
+            continue;
+        }
+        if let Some(bytes) = find_folder_cover(Path::new(&t.path)) {
+            if let Some((hash, cover_path, pal)) = cache_cover_and_palette(&bytes) {
+                db.update_album_cover(
+                    &album_id,
+                    &hash,
+                    &cover_path,
+                    &pal.accent_color,
+                    &pal.surface_color,
+                )?;
+                updated_albums += 1;
+            }
+        }
+    }
+    Ok(updated_albums)
 }
 
 fn parse_audio_file(path: &Path, file_size: u64, now: i64, provider_id: &str) -> Option<Track> {

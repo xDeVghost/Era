@@ -253,6 +253,27 @@
 
         <div class="setting-row" style="margin-top:8px;padding-top:12px;border-top:1px solid var(--border);">
           <div>
+            <div class="s-title">{t("cover_sync_title")}</div>
+            <div class="s-sub">{t("cover_sync_sub")}</div>
+          </div>
+          <button
+            class="btn-soft"
+            disabled={library.coverSync.syncing}
+            onclick={() => library.syncMissingCovers()}
+          >
+            <Icon name="image" size={16} />
+            <span>
+              {#if library.coverSync.syncing}
+                {library.coverSync.processed} / {library.coverSync.total}
+              {:else}
+                {t("cover_sync_btn")}
+              {/if}
+            </span>
+          </button>
+        </div>
+
+        <div class="setting-row" style="margin-top:8px;padding-top:12px;border-top:1px solid var(--border);">
+          <div>
             <div class="s-title">{t("sample_track_title")}</div>
             <div class="s-sub">{t("sample_track_sub")}</div>
           </div>
@@ -308,6 +329,22 @@
               English
             </button>
           </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="s-title">{t("restore_last_track_title")}</div>
+            <div class="s-sub">{t("restore_last_track_sub")}</div>
+          </div>
+          <button
+            class="md-switch"
+            data-checked={ui.settings.restore_last_track}
+            onclick={() =>
+              ui.updateSettings({
+                restore_last_track: !ui.settings.restore_last_track,
+              })}
+            aria-label={t("restore_last_track_title")}
+          ></button>
         </div>
 
         <div class="setting-row">
@@ -870,7 +907,7 @@
   .modal {
     width: 620px;
     max-width: 100%;
-    max-height: 84vh;
+    max-height: 88vh;
     background: var(--surface-popover);
     color: var(--text-primary);
     border-radius: var(--radius-lg);
@@ -884,7 +921,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 18px 12px 22px;
+    padding: 16px 20px 12px 24px;
   }
 
   .m-header h2 {
@@ -895,8 +932,8 @@
 
   .m-tabs {
     display: flex;
-    gap: 18px;
-    padding: 0 22px;
+    gap: 20px;
+    padding: 0 24px;
     border-bottom: 1px solid var(--border);
   }
 
@@ -914,11 +951,11 @@
   }
 
   .m-body {
-    padding: 18px 22px 22px;
+    padding: 18px 24px 20px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
   }
 
   .row-head {
@@ -937,6 +974,8 @@
     color: #fff;
     font-size: 13px;
     font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .btn-soft {
@@ -947,19 +986,21 @@
     background: var(--bg-subtle);
     color: var(--text-primary);
     font-size: 13px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .folder-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
   }
 
   .folder-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px;
+    padding: 9px 13px;
     border-radius: var(--radius-sm);
     background: var(--bg-subtle);
     gap: 10px;
@@ -978,6 +1019,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 16px;
+    padding: 1px 0;
   }
 
   .setting-row.col {
@@ -1009,6 +1051,8 @@
   .s-sub {
     font-size: 12px;
     color: var(--text-secondary);
+    margin-top: 2px;
+    line-height: 1.35;
   }
 
   .seg {
@@ -1135,13 +1179,16 @@
   .provider-list {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 11px;
   }
 
   .prov-card {
     padding: 12px 14px;
     border-radius: var(--radius-md);
     background: var(--bg-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
   }
 
   .prov-top {

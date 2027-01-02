@@ -47,6 +47,8 @@ pub struct Playlist {
     pub name: String,
     pub track_count: u32,
     pub cover_paths: Vec<String>,
+    #[serde(default)]
+    pub custom_cover_path: Option<String>,
     pub created_at: i64,
 }
 
@@ -164,6 +166,22 @@ pub struct ScanProgress {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverSyncProgress {
+    pub syncing: bool,
+    pub processed: usize,
+    pub total: usize,
+    pub found: usize,
+    pub current_album: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverSyncSummary {
+    pub total: usize,
+    pub found: usize,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WallhavenWallpaper {
     pub id: String,
     pub path: String,
@@ -216,6 +234,8 @@ pub struct AppSettings {
     pub online_lyrics: bool,
     #[serde(default)]
     pub sample_track_hidden: bool,
+    #[serde(default)]
+    pub restore_last_track: bool,
     pub theme: String, // "light" | "dark" | "system"
     pub dynamic_mini_player_tint: bool,
     pub background_mode: String, // "pixelart" | "wallhaven" | "custom" | "cover-blur"
@@ -254,6 +274,7 @@ impl Default for AppSettings {
             prevent_sleep: true,
             online_lyrics: true,
             sample_track_hidden: false,
+            restore_last_track: false,
             theme: "light".to_string(),
             dynamic_mini_player_tint: true,
             background_mode: "pixelart".to_string(),
@@ -373,6 +394,15 @@ pub struct UpdateInstallResult {
     pub will_exit: bool,
     pub saved_path: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPlaybackSession {
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub shuffle: bool,
+    pub repeat: String,
+    pub automix: bool,
 }
 
 impl Default for CastStatus {

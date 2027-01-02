@@ -447,6 +447,7 @@ pub async fn get_playlists(
                     )]
                 })
                 .unwrap_or_default(),
+            custom_cover_path: None,
             created_at: 0,
         })
         .collect();

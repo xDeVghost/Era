@@ -6,14 +6,16 @@ use crate::db::Database;
 use crate::integrations::discord::DiscordPresence;
 use crate::integrations::lastfm::{self, LastFmTracker};
 use crate::integrations::listenbrainz::{self, ListenBrainzTracker};
+use crate::library::covers;
 use crate::library::lyrics::{fetch_online_lyrics_lrclib, load_lyrics_for_track, parse_lrc};
+use crate::library::palette;
 use crate::library::scanner;
 use crate::library::tags::write_track_tags;
 use crate::models::{
     Album, AppSettings, ArtistDetail, AudioDeviceInfo, AudioSettings, CastDevice, CastStatus,
-    LastFmStatus, ListenBrainzStatus, LyricsResponse, PlaybackSnapshot, Playlist, ProviderInfo,
-    SubsonicSearchResult, TagUpdate, Track, UpdateCheckResult, UpdateInstallResult,
-    WallhavenWallpaper,
+    CoverSyncProgress, CoverSyncSummary, LastFmStatus, ListenBrainzStatus, LyricsResponse,
+    PlaybackSnapshot, Playlist, ProviderInfo, SubsonicSearchResult, TagUpdate, Track,
+    UpdateCheckResult, UpdateInstallResult, WallhavenWallpaper,
 };
 use crate::platform::sleep::SleepInhibitor;
 use crate::providers::{secrets, subsonic, ProviderRegistry};
@@ -75,6 +77,312 @@ pub fn scan_library(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
         let _ = scanner::scan_library(&app, &db);
     });
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_explorer_select_arg(raw_path: &str) -> String {
+    let normalized = raw_path.replace('/', "\\");
+    let stripped = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let escaped = stripped.replace('"', "");
+    format!("/select,\"{escaped}\"")
+}
+
+#[tauri::command]
+pub fn show_album_in_explorer(state: State<'_, AppState>, album_id: String) -> Result<(), String> {
+    let tracks = state.db.get_album_tracks(&album_id)?;
+    let track = tracks
+        .iter()
+        .find(|t| t.provider_id == "local")
+        .or_else(|| tracks.iter().find(|t| t.provider_id != "subsonic"))
+        .ok_or_else(|| "Локальный файл альбома не найден".to_string())?;
+    let file_path = Path::new(&track.path);
+    let parent_dir = file_path.parent();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if file_path.is_file() {
+            let arg = format_windows_explorer_select_arg(&track.path);
+            std::process::Command::new("explorer.exe")
+                .raw_arg(arg)
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+            return Ok(());
+        }
+        if let Some(dir) = parent_dir.filter(|d| d.is_dir()) {
+            let clean = dir.to_string_lossy().replace('/', "\\");
+            let stripped = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+            std::process::Command::new("explorer.exe")
+                .arg(stripped)
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть папку: {e}"))?;
+            return Ok(());
+        }
+        return Err("Папка альбома не найдена на диске".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dir = parent_dir
+            .filter(|d| d.is_dir())
+            .ok_or_else(|| "Папка альбома не найдена на диске".to_string())?;
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть файловый менеджер: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = parent_dir;
+        std::process::Command::new("open")
+            .args(["-R", &track.path])
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = parent_dir;
+        Err("Открытие папки не поддерживается на этой платформе".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_windows_explorer_select_arg;
+
+    #[test]
+    fn windows_explorer_select_arg_quotes_only_path() {
+        assert_eq!(
+            format_windows_explorer_select_arg(r"\\?\D:\Из загрузок\TMH (2017)\01.flac"),
+            r#"/select,"D:\Из загрузок\TMH (2017)\01.flac""#
+        );
+        assert_eq!(
+            format_windows_explorer_select_arg(r#"C:/Music/Album "A"/01.flac"#),
+            r#"/select,"C:\Music\Album A\01.flac""#
+        );
+    }
+}
+
+static COVER_SYNC_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct CoverSyncGuard;
+
+impl CoverSyncGuard {
+    fn acquire() -> Result<Self, String> {
+        use std::sync::atomic::Ordering;
+        COVER_SYNC_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| Self)
+            .map_err(|_| "Синхронизация обложек уже выполняется".to_string())
+    }
+}
+
+impl Drop for CoverSyncGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        COVER_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+pub fn set_album_cover(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    album_id: String,
+    image_path: String,
+) -> Result<String, String> {
+    let p = Path::new(&image_path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    if !meta.is_file() {
+        return Err("Выбранный путь не является файлом".to_string());
+    }
+    if meta.len() > 25 * 1024 * 1024 {
+        return Err("Файл изображения слишком большой (макс. 25 МБ)".to_string());
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    let cover_path =
+        covers::apply_cover_bytes_to_album(&state.db, &state.engine, &album_id, &bytes, true, true)?;
+    let _ = app.emit("library://updated", ());
+    Ok(cover_path)
+}
+
+#[tauri::command]
+pub async fn fetch_album_cover(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    album_id: String,
+) -> Result<bool, String> {
+    let tracks = state.db.get_album_tracks(&album_id)?;
+    let Some(first) = tracks.first() else {
+        return Ok(false);
+    };
+    let artist = if first.album_artist.trim().is_empty() {
+        first.artist.clone()
+    } else {
+        first.album_artist.clone()
+    };
+    let album_title = first.album.clone();
+    let has_valid_cover = first
+        .cover_path
+        .as_deref()
+        .map(|p| !p.is_empty() && Path::new(p).is_file())
+        .unwrap_or(false);
+
+    if !has_valid_cover {
+        if let Some(local_track) = tracks.iter().find(|t| t.provider_id == "local") {
+            if let Some(bytes) = palette::find_folder_cover(Path::new(&local_track.path)) {
+                covers::apply_cover_bytes_to_album(
+                    &state.db,
+                    &state.engine,
+                    &album_id,
+                    &bytes,
+                    false,
+                    false,
+                )?;
+                let _ = app.emit("library://updated", ());
+                return Ok(true);
+            }
+        }
+    }
+
+    if let Some(bytes) = covers::fetch_cover_bytes(&artist, &album_title).await? {
+        covers::apply_cover_bytes_to_album(
+            &state.db,
+            &state.engine,
+            &album_id,
+            &bytes,
+            true,
+            false,
+        )?;
+        let _ = app.emit("library://updated", ());
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+#[tauri::command]
+pub async fn sync_missing_album_covers(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CoverSyncSummary, String> {
+    let _guard = CoverSyncGuard::acquire()?;
+    let albums = state.db.get_albums("title", true)?;
+
+    let mut targets = Vec::new();
+    for album in albums {
+        let has_valid_cover = album
+            .cover_path
+            .as_deref()
+            .map(|p| !p.is_empty() && Path::new(p).is_file())
+            .unwrap_or(false);
+        if has_valid_cover {
+            continue;
+        }
+        let tracks = state.db.get_album_tracks(&album.id)?;
+        if let Some(local_track) = tracks.into_iter().find(|t| t.provider_id == "local") {
+            targets.push((album, local_track));
+        }
+    }
+
+    let total = targets.len();
+    let _ = app.emit(
+        "library://cover-sync-progress",
+        CoverSyncProgress {
+            syncing: true,
+            processed: 0,
+            total,
+            found: 0,
+            current_album: String::new(),
+        },
+    );
+
+    let mut found = 0usize;
+    let mut last_online_req: Option<std::time::Instant> = None;
+
+    for (idx, (album, local_track)) in targets.iter().enumerate() {
+        let _ = app.emit(
+            "library://cover-sync-progress",
+            CoverSyncProgress {
+                syncing: true,
+                processed: idx,
+                total,
+                found,
+                current_album: album.title.clone(),
+            },
+        );
+
+        let mut album_updated = false;
+        if let Some(bytes) = palette::find_folder_cover(Path::new(&local_track.path)) {
+            if covers::apply_cover_bytes_to_album(
+                &state.db,
+                &state.engine,
+                &album.id,
+                &bytes,
+                false,
+                false,
+            )
+            .is_ok()
+            {
+                album_updated = true;
+            }
+        }
+
+        if !album_updated
+            && !covers::is_placeholder(&album.artist)
+            && !covers::is_placeholder(&album.title)
+        {
+            if let Some(last) = last_online_req {
+                let elapsed = last.elapsed();
+                if elapsed < std::time::Duration::from_millis(1100) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1100) - elapsed).await;
+                }
+            }
+            last_online_req = Some(std::time::Instant::now());
+
+            if let Ok(Some(bytes)) = covers::fetch_cover_bytes(&album.artist, &album.title).await {
+                if covers::apply_cover_bytes_to_album(
+                    &state.db,
+                    &state.engine,
+                    &album.id,
+                    &bytes,
+                    true,
+                    false,
+                )
+                .is_ok()
+                {
+                    album_updated = true;
+                }
+            }
+        }
+
+        if album_updated {
+            found += 1;
+            let _ = app.emit("library://updated", ());
+        }
+    }
+
+    let _ = app.emit(
+        "library://cover-sync-progress",
+        CoverSyncProgress {
+            syncing: false,
+            processed: total,
+            total,
+            found,
+            current_album: String::new(),
+        },
+    );
+
+    Ok(CoverSyncSummary {
+        total,
+        found,
+        skipped: total.saturating_sub(found),
+    })
 }
 
 #[tauri::command]
@@ -237,6 +545,42 @@ pub fn rename_playlist(state: State<'_, AppState>, id: String, name: String) -> 
 #[tauri::command]
 pub fn delete_playlist(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.db.delete_playlist(&id)
+}
+
+#[tauri::command]
+pub fn set_playlist_cover(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: String,
+    image_path: String,
+) -> Result<String, String> {
+    let p = Path::new(&image_path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    if !meta.is_file() {
+        return Err("Выбранный путь не является файлом".to_string());
+    }
+    if meta.len() > 25 * 1024 * 1024 {
+        return Err("Файл изображения слишком большой (макс. 25 МБ)".to_string());
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    let (_hash, cached_path, _palette) = palette::cache_cover_and_palette(&bytes)
+        .ok_or_else(|| "Не удалось декодировать изображение".to_string())?;
+    state
+        .db
+        .set_playlist_cover(&playlist_id, Some(&cached_path))?;
+    let _ = app.emit("library://updated", ());
+    Ok(cached_path)
+}
+
+#[tauri::command]
+pub fn clear_playlist_cover(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<(), String> {
+    state.db.set_playlist_cover(&playlist_id, None)?;
+    let _ = app.emit("library://updated", ());
+    Ok(())
 }
 
 #[tauri::command]

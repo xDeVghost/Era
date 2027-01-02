@@ -40,6 +40,7 @@ const defaultAppSettings: AppSettings = {
   prevent_sleep: true,
   online_lyrics: true,
   sample_track_hidden: false,
+  restore_last_track: false,
   theme: "light",
   dynamic_mini_player_tint: true,
   background_mode: "pixelart",
@@ -72,6 +73,24 @@ export type ViewRoute =
   | { kind: "playlist"; id: string; source: "local" | "subsonic"; meta?: Playlist }
   | { kind: "artist"; name: string };
 
+export type ContextMenuItem =
+  | { kind: "separator" }
+  | {
+      kind?: "action";
+      label: string;
+      icon?: string;
+      shortcut?: string;
+      disabled?: boolean;
+      danger?: boolean;
+      action: () => void | Promise<void>;
+    };
+
+export interface ContextMenuState {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
+}
+
 class UiStore {
   activeTab = $state<"albums" | "tracks" | "playlists" | "server">("albums");
   route = $state<ViewRoute>({ kind: "library" });
@@ -98,6 +117,15 @@ class UiStore {
 
   tagEditorTrack = $state<Track | null>(null);
   addToPlaylistTracks = $state<Track[] | null>(null);
+  contextMenu = $state<ContextMenuState | null>(null);
+
+  openContextMenu(x: number, y: number, items: ContextMenuItem[]) {
+    this.contextMenu = { x, y, items };
+  }
+
+  closeContextMenu() {
+    this.contextMenu = null;
+  }
 
   settings = $state<AppSettings>(defaultAppSettings);
   providers = $state<ProviderInfo[]>([]);
@@ -112,7 +140,7 @@ class UiStore {
 
   isFullscreen = $state(false);
 
-  appVersion = $state("0.3.1");
+  appVersion = $state("0.3.2");
   updateInfo = $state<UpdateCheckResult | null>(null);
   updateChecking = $state(false);
   updateInstalling = $state(false);
@@ -136,7 +164,7 @@ class UiStore {
       const [s, p, v] = await Promise.all([
         invoke<AppSettings>("get_app_settings"),
         invoke<ProviderInfo[]>("list_providers"),
-        invoke<string>("get_app_version").catch(() => "0.3.1"),
+        invoke<string>("get_app_version").catch(() => "0.3.2"),
       ]);
       this.appVersion = v;
       this.settings = {

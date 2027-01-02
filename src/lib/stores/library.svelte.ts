@@ -2,10 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../i18n.svelte";
-import type { Album, AppSettings, Playlist, ScanProgress, TagUpdate, Track } from "../types";
+import type {
+  Album,
+  AppSettings,
+  CoverSyncProgress,
+  CoverSyncSummary,
+  Playlist,
+  ScanProgress,
+  TagUpdate,
+  Track,
+} from "../types";
 import { ui } from "./ui.svelte";
 
 class LibraryStore {
+  loaded = $state(false);
   folders = $state<string[]>([]);
   albums = $state<Album[]>([]);
   tracks = $state<Track[]>([]);
@@ -22,6 +32,13 @@ class LibraryStore {
     total: 0,
     current_file: "",
   });
+  coverSync = $state<CoverSyncProgress>({
+    syncing: false,
+    processed: 0,
+    total: 0,
+    found: 0,
+    current_album: "",
+  });
 
   syncSortFromSettings(s: AppSettings) {
     this.albumSortBy = s.album_sort_by ?? "title";
@@ -33,6 +50,9 @@ class LibraryStore {
   async init() {
     await listen<ScanProgress>("library://scan-progress", (e) => {
       this.scanProgress = e.payload;
+    });
+    await listen<CoverSyncProgress>("library://cover-sync-progress", (e) => {
+      this.coverSync = e.payload;
     });
     await listen("library://updated", async () => {
       await this.refreshAll();
@@ -60,6 +80,8 @@ class LibraryStore {
       this.playlists = playlists;
     } catch (e) {
       console.error("Library refresh error:", e);
+    } finally {
+      this.loaded = true;
     }
   }
 
@@ -104,6 +126,54 @@ class LibraryStore {
 
   async rescan() {
     await invoke("scan_library");
+  }
+
+  async pickAndSetAlbumCover(albumId: string) {
+    try {
+      const selected = await open({
+        multiple: false,
+        title: t("pick_cover_title"),
+        filters: [
+          {
+            name: t("images_filter"),
+            extensions: ["jpg", "jpeg", "png", "webp"],
+          },
+        ],
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        await invoke<string>("set_album_cover", { albumId, imagePath: selected });
+        await this.refreshAll();
+        ui.showToast(t("cover_updated_toast"));
+      }
+    } catch (e) {
+      ui.showToast(String(e));
+    }
+  }
+
+  async fetchAlbumCoverOnline(albumId: string) {
+    try {
+      ui.showToast(t("cover_searching_toast"));
+      const found = await invoke<boolean>("fetch_album_cover", { albumId });
+      await this.refreshAll();
+      ui.showToast(found ? t("cover_updated_toast") : t("cover_not_found_toast"));
+    } catch (e) {
+      ui.showToast(String(e));
+    }
+  }
+
+  async syncMissingCovers() {
+    if (this.coverSync.syncing) return;
+    try {
+      const res = await invoke<CoverSyncSummary>("sync_missing_album_covers");
+      await this.refreshAll();
+      if (res.total === 0) {
+        ui.showToast(t("cover_sync_done_all"));
+      } else {
+        ui.showToast(`${t("cover_sync_done")}: ${res.found} / ${res.total}`);
+      }
+    } catch (e) {
+      ui.showToast(String(e));
+    }
   }
 
   async hideSampleTrack() {
@@ -172,8 +242,44 @@ class LibraryStore {
     await this.refreshPlaylists();
   }
 
+  async pickAndSetPlaylistCover(playlistId: string) {
+    try {
+      const selected = await open({
+        multiple: false,
+        title: t("pick_playlist_cover_title"),
+        filters: [
+          {
+            name: t("images_filter"),
+            extensions: ["jpg", "jpeg", "png", "webp"],
+          },
+        ],
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        await invoke<string>("set_playlist_cover", {
+          playlistId,
+          imagePath: selected,
+        });
+        await this.refreshPlaylists();
+        ui.showToast(t("playlist_cover_updated_toast"));
+      }
+    } catch (e) {
+      ui.showToast(String(e));
+    }
+  }
+
+  async clearPlaylistCover(playlistId: string) {
+    try {
+      await invoke("clear_playlist_cover", { playlistId });
+      await this.refreshPlaylists();
+      ui.showToast(t("playlist_cover_cleared_toast"));
+    } catch (e) {
+      ui.showToast(String(e));
+    }
+  }
+
   async reorderPlaylist(playlistId: string, trackIds: string[]) {
     await invoke("reorder_playlist", { playlistId, trackIds });
+    await this.refreshPlaylists();
   }
 
   async saveTags(update: TagUpdate): Promise<Track> {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import { coverUrl } from "../format";
   import { t } from "../i18n.svelte";
   import { library } from "../stores/library.svelte";
@@ -28,9 +29,80 @@
     await player.playTracks(library.tracks, 0);
   }
 
+  const missingCoversCount = $derived(
+    library.albums.filter((a) => !a.cover_path).length
+  );
+
   async function playAlbumQuick(e: Event, album: Album) {
     e.stopPropagation();
     await player.playAlbum(album.id, 0);
+  }
+
+  function openAlbumContextMenu(e: MouseEvent, album: Album) {
+    e.preventDefault();
+    e.stopPropagation();
+    ui.openContextMenu(e.clientX, e.clientY, [
+      {
+        label: t("play"),
+        icon: "play",
+        action: async () => {
+          await player.playAlbum(album.id, 0);
+        },
+      },
+      {
+        label: t("add_to_queue"),
+        icon: "plus",
+        action: async () => {
+          const list = await library.getAlbumTracks(album.id);
+          await player.addToQueue(list);
+          ui.showToast(t("added_to_queue"));
+        },
+      },
+      {
+        label: t("add_to_playlist"),
+        icon: "playlist-add",
+        action: async () => {
+          const list = await library.getAlbumTracks(album.id);
+          ui.addToPlaylistTracks = list;
+        },
+      },
+      { kind: "separator" },
+      {
+        label: t("ctx_load_cover"),
+        icon: "image",
+        action: async () => {
+          await library.pickAndSetAlbumCover(album.id);
+        },
+      },
+      {
+        label: t("ctx_fetch_cover_online"),
+        icon: "download",
+        action: async () => {
+          await library.fetchAlbumCoverOnline(album.id);
+        },
+      },
+      {
+        label: t("ctx_show_in_explorer"),
+        icon: "folder",
+        action: async () => {
+          try {
+            await invoke("show_album_in_explorer", { albumId: album.id });
+          } catch (err) {
+            ui.showToast(String(err));
+          }
+        },
+      },
+      { kind: "separator" },
+      {
+        label: t("ctx_refresh"),
+        icon: "refresh",
+        shortcut: "Ctrl+R",
+        action: async () => {
+          await library.rescan();
+          await library.refreshAll();
+        },
+      },
+    ]);
   }
 </script>
 
@@ -45,6 +117,22 @@
         <Icon name="shuffle" size={18} />
         <span>{t("shuffle")}</span>
       </button>
+      {#if missingCoversCount > 0 || library.coverSync.syncing}
+        <button
+          class="text-action subtle"
+          onclick={() => library.syncMissingCovers()}
+          disabled={library.coverSync.syncing}
+        >
+          <Icon name="image" size={17} />
+          <span>
+            {#if library.coverSync.syncing}
+              {t("cover_sync_progress")}: {library.coverSync.processed} / {library.coverSync.total}
+            {:else}
+              {t("cover_sync_btn")}
+            {/if}
+          </span>
+        </button>
+      {/if}
     </div>
 
     <div class="right-actions">
@@ -85,7 +173,7 @@
     </div>
   {/if}
 
-  {#if library.albums.length === 0}
+  {#if library.loaded && library.albums.length === 0}
     <div class="empty-state">
       <div class="empty-icon"><Icon name="disc" size={56} /></div>
       <h2>{t("library_empty_title")}</h2>
@@ -95,7 +183,7 @@
         <span>{t("add_folder_title")}</span>
       </button>
     </div>
-  {:else}
+  {:else if library.albums.length > 0}
     <div class="albums-grid">
       {#each library.albums as album (album.id)}
         <div
@@ -103,6 +191,7 @@
           role="button"
           tabindex="0"
           onclick={() => ui.openAlbum(album.id)}
+          oncontextmenu={(e) => openAlbumContextMenu(e, album)}
           onkeydown={(e) => {
             if (e.key === "Enter" || e.key === " ") ui.openAlbum(album.id);
           }}
@@ -186,6 +275,14 @@
   .text-action:disabled {
     opacity: 0.4;
     cursor: default;
+  }
+
+  .text-action.subtle {
+    color: var(--text-secondary);
+  }
+
+  .text-action.subtle:hover:not(:disabled) {
+    color: var(--accent);
   }
 
   .sort-label,
